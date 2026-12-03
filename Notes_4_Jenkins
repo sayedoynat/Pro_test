@@ -1,0 +1,226 @@
+def SERVICES = [
+    'file-service': 'services/file-service/Dockerfile',
+    'chat-service': 'services/chat-service/Dockerfile',
+    'user-service': 'services/user-service/Dockerfile',
+    'web'         : 'apps/web/Dockerfile',
+]
+
+// Liveness probe run INSIDE a service container (the images have no curl)
+def HEALTH_JS = "fetch('http://127.0.0.1:'+process.env.PORT+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
+// Run a block inside a Node 22 container that shares the Jenkins workspace
+def inNode(Closure body) {
+    docker.image('node:22-alpine').inside('-e HOME=/tmp -e npm_config_cache=/tmp/.npm -e CI=true') {
+        body()
+    }
+}
+
+// Poll a container until a command succeeds inside it (max about 60 s)
+def waitHealthy(String container, String cmd) {
+    sh """
+        for i in \$(seq 1 30); do
+            if docker exec ${container} ${cmd} >/dev/null 2>&1; then
+                echo "${container}: healthy"
+                exit 0
+            fi
+            if [ "\$(docker inspect -f '{{.State.Running}}' ${container})" != "true" ]; then
+                echo "${container}: container exited"
+                docker logs ${container}
+                exit 1
+            fi
+            sleep 2
+        done
+        echo "${container}: not healthy after 60 s"
+        docker logs ${container}
+        exit 1
+    """
+}
+
+pipeline {
+    agent {
+        label 'docker'
+        
+    }
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        timeout(time: 30, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+
+    parameters {
+        booleanParam(name: 'PUSH_IMAGES', defaultValue: true,
+                     description: 'Push images to the registry (main branch only)')
+    }
+
+    environment {
+        IMAGE_PREFIX     = 'sayedoynat'
+        DOCKER_BUILDKIT  = '1'
+        TRIVY_EXIT_CODE  = '1'   // 1 = fail the build on findings, 0 = report only
+    }
+
+    stages {
+
+        stage('Prepare') {
+            steps {
+                script {
+                    env.GIT_SHORT = sh(script: 'git rev-parse --short=7 HEAD', returnStdout: true).trim()
+                    // e.g. main-f80d984 or feature-sayed-f80d984 (tags may not contain "/")
+                    env.IMAGE_TAG = "${env.BRANCH_NAME ?: 'local'}-${env.GIT_SHORT}".replaceAll('[^A-Za-z0-9_.-]', '-')
+                }
+                echo "Image tag: ${env.IMAGE_TAG}"
+                sh 'docker version --format "docker client {{.Client.Version}} / server {{.Server.Version}}"'
+            }
+        }
+
+        stage('Install') {
+            steps {
+                script {
+                    inNode { sh 'npm ci --no-audit --no-fund' }
+                }
+            }
+        }
+
+        stage('Lint and format') {
+            parallel {
+                stage('ESLint') {
+                    steps { script { inNode { sh 'npm run lint' } } }
+                }
+                stage('Prettier') {
+                    steps { script { inNode { sh 'npm run format:check' } } }
+                }
+            }
+        }
+
+        stage('Build') {
+            // builds packages/common, the 3 services and the web app (web runs tsc --noEmit first)
+            steps {
+                script { inNode { sh 'npm run build' } }
+            }
+        }
+
+        stage('Unit tests') {
+            // jest in the 3 services; CI=true makes jest run in --ci mode
+            steps {
+                script { inNode { sh 'npm test' } }
+            }
+        }
+
+        stage('Lint Dockerfiles') {
+            steps {
+                script {
+                    SERVICES.each { name, file ->
+                        sh "docker run --rm -i hadolint/hadolint hadolint --failure-threshold warning - < ${file}"
+                    }
+                }
+            }
+        }
+
+        stage('Build images') {
+            steps {
+                script {
+                    def builds = [failFast: true]
+                    SERVICES.each { name, file ->
+                        builds[name] = {
+                            sh """
+                                docker build -f ${file} \\
+                                    -t ${env.IMAGE_PREFIX}/${name}:${env.IMAGE_TAG} \\
+                                    --label org.opencontainers.image.revision=${env.GIT_SHORT} \\
+                                    .
+                            """
+                        }
+                    }
+                    parallel builds
+                }
+            }
+        }
+
+        stage('Smoke test') {
+            // Start every image and check it really boots. No ports are published, so builds
+            // cannot collide with anything else on the agent.
+            steps {
+                script {
+                    def label = "ci.build=${env.BUILD_TAG}"
+                    SERVICES.each { name, file ->
+                        def c     = "ci-${name}-${env.BUILD_NUMBER}"
+                        def image = "${env.IMAGE_PREFIX}/${name}:${env.IMAGE_TAG}"
+                        if (name == 'web') {
+                            // nginx resolves the upstream names at start, so give it fake ones
+                            sh """
+                                docker run -d --name ${c} --label ${label} \\
+                                    --add-host file-service:127.0.0.1 \\
+                                    --add-host chat-service:127.0.0.1 \\
+                                    --add-host user-service:127.0.0.1 \\
+                                    -e KEYCLOAK_URL=http://keycloak.ci.test ${image}
+                            """
+                            waitHealthy(c, 'wget -q -O /dev/null http://127.0.0.1:8080/healthz')
+                            // proves the entrypoint script wrote config.js from the env var
+                            sh "docker exec ${c} wget -q -O - http://127.0.0.1:8080/config.js | grep -q keycloak.ci.test"
+                        } else {
+                            // /health does not touch Postgres, Redis or Keycloak, so .env.example is enough
+                            sh "docker run -d --name ${c} --label ${label} --env-file services/${name}/.env.example ${image}"
+                            waitHealthy(c, "node -e \"${HEALTH_JS}\"")
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Trivy scan') {
+            // Fails on CRITICAL vulnerabilities that already have a fix. Change TRIVY_EXIT_CODE to 0
+            // above to start in report-only mode.
+            steps {
+                script {
+                    SERVICES.each { name, file ->
+                        sh """
+                            docker run --rm \\
+                                -v /var/run/docker.sock:/var/run/docker.sock \\
+                                -v trivy-cache:/root/.cache/ \\
+                                aquasec/trivy:latest image \\
+                                --severity CRITICAL --ignore-unfixed --no-progress \\
+                                --exit-code ${env.TRIVY_EXIT_CODE} \\
+                                ${env.IMAGE_PREFIX}/${name}:${env.IMAGE_TAG}
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Push images') {
+            when {
+                expression { return params.PUSH_IMAGES }
+            }
+            steps {
+                withCredentials([usernamePassword(credentialsId: 'registry-credentials',
+                                                  usernameVariable: 'REG_USER',
+                                                  passwordVariable: 'REG_PASS')]) {
+                    script {
+                        sh 'echo "$REG_PASS" | docker login -u "$REG_USER" --password-stdin'
+                        SERVICES.keySet().each { name ->
+                            def image = "${env.IMAGE_PREFIX}/${name}:${env.IMAGE_TAG}"
+                            sh "docker push ${image}"
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            // remove the smoke-test containers of THIS build, and never leave a login behind
+            sh '''
+                ids=$(docker ps -aq --filter "label=ci.build=$BUILD_TAG")
+                [ -z "$ids" ] || docker rm -f $ids
+                docker logout >/dev/null 2>&1 || true
+            '''
+        }
+        success {
+            echo "NexusDrive CI passed: images nexusdrive/*:${env.IMAGE_TAG}"
+        }
+        failure {
+            echo 'NexusDrive CI failed. Check the first red stage above.'
+        }
+    }
+}
