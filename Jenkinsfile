@@ -105,6 +105,68 @@ pipeline {
                 }
             }
         }
+    
+        stage('Smoke test') {
+                steps {
+                    script {
+                        def label = "ci.build=${env.BUILD_TAG}"
+                        SERVICES.each { name, file ->
+                            def c     = "ci-${name}-${env.BUILD_NUMBER}"
+                            def image = "${env.IMAGE_PREFIX}/${name}:${env.IMAGE_TAG}"
+                            if (name == 'web') {
+                                // nginx resolves the upstream names at start, so give it fake ones
+                                sh """
+                                    docker run -d --name ${c} --label ${label} \\
+                                        --add-host file-service:127.0.0.1 \\
+                                        --add-host chat-service:127.0.0.1 \\
+                                        --add-host user-service:127.0.0.1 \\
+                                        -e KEYCLOAK_URL=http://keycloak.ci.test ${image}
+                                """
+                                waitHealthy(c, 'wget -q -O /dev/null http://127.0.0.1:8080/healthz')
+                                // proves the entrypoint script wrote config.js from the env var
+                                sh "docker exec ${c} wget -q -O - http://127.0.0.1:8080/config.js | grep -q keycloak.ci.test"
+                            } else {
+                                // /health does not touch Postgres, Redis or Keycloak, so .env.example is enough
+                                sh "docker run -d --name ${c} --label ${label} --env-file services/${name}/.env.example ${image}"
+                                waitHealthy(c, "node -e \"${HEALTH_JS}\"")
+                            }
+                        }
+                    }
+                }
+        }
+    
+        stage('Trivy scan') {.
+            steps {
+                script {
+                    SERVICES.each { name, file ->
+                        sh """
+                            docker run --rm \\
+                                -v /var/run/docker.sock:/var/run/docker.sock \\
+                                -v trivy-cache:/root/.cache/ \\
+                                aquasec/trivy:latest image \\
+                                --severity CRITICAL --ignore-unfixed --no-progress \\
+                                --exit-code ${env.TRIVY_EXIT_CODE} \\
+                                ${env.IMAGE_PREFIX}/${name}:${env.IMAGE_TAG}
+                        """
+                    }
+                }
+            }
+        }
     }
 
+    post {
+        always {
+            sh '''
+                ids=$(docker ps -aq --filter "label=ci.build=$BUILD_TAG")
+                [ -z "$ids" ] || docker rm -f $ids
+                docker logout >/dev/null 2>&1 || true
+            '''
+        }
+        success {
+            echo "NexusDrive CI passed: images nexusdrive/*:${env.IMAGE_TAG}"
+        }
+        failure {
+            echo 'NexusDrive CI failed. Check the first red stage above.'
+        }
+    }
 }
