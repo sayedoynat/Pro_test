@@ -135,7 +135,7 @@ pipeline {
                 }
         }
     
-        stage('Trivy scan') {.
+        stage('Trivy scan') {
             steps {
                 script {
                     SERVICES.each { name, file ->
